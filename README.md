@@ -14,7 +14,9 @@ The guide that explains every step: [docs.oddy.dev/guides/github-actions-runners
 | [setup.sh](setup.sh)                     | The same with the `oddy` CLI                                       |
 | [terraform/](terraform/)                 | The same with Terraform or OpenTofu                                |
 | [pulumi/](pulumi/)                       | The same with Pulumi, in TypeScript                                |
-| [values/](values/)                       | The Helm values of the three services, shared by all of the above  |
+| [values/](values/)                       | The Helm values of the three services, for the prompt and the CLI  |
+| [hooks/](hooks/)                         | The scripts the runners run: tools, the kubedock sidecar, job hooks |
+| [kubedock/](kubedock/)                   | Oddy's kubedock patch, built and published by a workflow           |
 | [examples/ci.yml](examples/ci.yml)       | A workflow for these runners: tests with a database, a kaniko build |
 
 ## Before you start
@@ -41,6 +43,10 @@ ODDY_ORG=acme GITHUB_OWNER=acme GITHUB_REPO=shop RUNNER_LABEL=oddy GITHUB_TOKEN=
 
 Needs [`oddy`](https://docs.oddy.dev/getting-started/install-the-cli/), `jq` and `envsubst`.
 
+Terraform and Pulumi spell out every setting of the three services in [terraform/main.tf](terraform/main.tf) and
+[pulumi/values.ts](pulumi/values.ts). A check compares them with [values/](values/) on every push, so all four ways set
+up the same runners.
+
 ## With Terraform
 
 ```sh
@@ -49,6 +55,8 @@ export ODDY_TOKEN=athc_... TF_VAR_github_token=github_pat_...
 terraform init
 terraform apply -var org=acme -var github_owner=acme -var github_repo=shop
 ```
+
+`min_runners` (default 2) and `max_runners` (default 8) set how many runners wait and how many run at most.
 
 `ODDY_TOKEN` is an [API token](https://apps.oddy.dev/settings/agents/api-tokens/new) with `apps:read`, `apps:write`,
 `secrets:write` and `deploys:write`.
@@ -63,6 +71,7 @@ pulumi config set org acme
 pulumi config set githubOwner acme
 pulumi config set githubRepo shop
 pulumi config set --secret githubToken github_pat_...
+# optional: pulumi config set minRunners 2 / maxRunners 8
 ODDY_TOKEN=athc_... pulumi up
 ```
 
@@ -81,7 +90,9 @@ Start from [examples/ci.yml](examples/ci.yml). What differs from GitHub's hosted
   alias, which is a Kubernetes Service, and every job shares one namespace: put `$GITHUB_RUN_ID` and the job in every
   container name and alias. There is no Docker DNS server at 127.0.0.11. A container gets 500m CPU unless it has the
   label `com.joyrex2001.kubedock.request-cpu` (and `...request-memory`); one container may have at most 2 CPUs and
-  4 GiB. Upstream kubedock 0.23.0 ignores `--add-host` and `docker exec -w/-e`.
+  4 GiB. kubedock runs with [Oddy's patch](kubedock/kubedock.patch), so files copied into a container before it
+  starts stay writable, and `--add-host`, `docker exec -w/-e`, tmpfs mounts and image references with both a tag and
+  a digest work.
 - **Images.** No `docker build` or buildx (they need privileges): build with kaniko in a container, from the
   checkout as a bind mount, as the example does.
 - **Time.** A container may wait a minute or two for a node, so raise test timeouts.

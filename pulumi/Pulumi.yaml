@@ -21,3 +21,9 @@ config:
   runnerLabel:
     type: string
     default: oddy
+  minRunners:
+    type: integer
+    default: 2
+  maxRunners:
+    type: integer
+    default: 8

@@ -1,0 +1,47 @@
+name: check
+
+# The CLI script, the agent prompt, Terraform and Pulumi must set up the same runners: Terraform's and Pulumi's values
+# are compared with values/, and the scripts are checked with shellcheck.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck setup.sh hooks/*.sh
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_wrapper: false
+
+      - name: Terraform values match values/
+        working-directory: terraform
+        run: |
+          tofu fmt -check -recursive
+          tofu init -backend=false
+          tofu validate
+          tofu test
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Pulumi values match values/
+        working-directory: pulumi
+        run: |
+          curl -fsSL https://get.pulumi.com | sh
+          export PATH="$HOME/.pulumi/bin:$PATH"
+          pulumi install
+          npx tsc --noEmit
+          node check.mts

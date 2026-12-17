@@ -62,24 +62,25 @@ resources:
         touch /tmp/.tools-installed
       kubedock.sh: |
         #!/bin/bash
-        # The sidecar: downloads kubedock, checks it and serves the Docker API on 127.0.0.1:2375. Oddy caps a pod's
-        # CPU at its request, so job containers get 500m unless they ask for more with the label
-        # com.joyrex2001.kubedock.request-cpu. On SIGTERM kubedock deletes its pods, so it first waits (at most
-        # 2 hours) for the runner's job to end.
-        # Upstream kubedock 0.23.0 ignores --add-host and the working directory and environment of docker exec, and
-        # fails when a job's container waits for quota longer than --timeout: see the README's notes on workflows.
+        # The sidecar: downloads kubedock with Oddy's patch (kubedock/ in this repository), checks it and serves the Docker API
+        # on 127.0.0.1:2375. Oddy caps a pod's CPU at its request, so job containers get 500m unless they ask for more with
+        # the label com.joyrex2001.kubedock.request-cpu. The annotation keeps the autoscaler from evicting busy pods. On
+        # SIGTERM kubedock deletes the pods and services it made, so the sidecar first waits (at most 2 hours) for the
+        # runner's job to end.
         set -euo pipefail
-        version=0.23.0
-        case "$(dpkg --print-architecture)" in
-          amd64) asset=kubedock_linux_x86_64.tar.gz sum=a58b35b8a8870054a4e4605c4a896e10fdac3e688fcb8b3896e898671ddeaacc ;;
-          arm64) asset=kubedock_linux_arm64.tar.gz sum=8d214dd7cc485483bde86193470b436f791e309bb4c4618c142d8fbf7435605d ;;
+        release=kubedock-1
+        arch=$(dpkg --print-architecture)
+        case "$arch" in
+          amd64) sum=f9361c7eef2a040483a9a80a01cc9525103938045c22349a81e469e7bc57dfae ;;
+          arm64) sum=3b9bd013c944aa5c682486de082bbdcfe467bf9359f0e799d3dffbc600d6de15 ;;
         esac
-        curl -fsSL --retry 10 --retry-all-errors -o /tmp/kubedock.tar.gz \
-          "https://github.com/joyrex2001/kubedock/releases/download/$version/$asset"
-        echo "$sum  /tmp/kubedock.tar.gz" | sha256sum -c --quiet
-        tar -xzf /tmp/kubedock.tar.gz -C /tmp kubedock
-        /tmp/kubedock server --listen-addr 127.0.0.1:2375 --reverse-proxy --inspector --pre-archive \
-          --initimage "joyrex2001/kubedock:$version" --request-cpu 500m --request-memory 768Mi --timeout 15m \
+        curl -fsSL --retry 10 --retry-all-errors -o /tmp/kubedock \
+          "https://github.com/OddyEU/github-runners/releases/download/$release/kubedock-linux-$arch"
+        echo "$sum  /tmp/kubedock" | sha256sum -c --quiet
+        chmod +x /tmp/kubedock
+        /tmp/kubedock server --listen-addr 127.0.0.1:2375 --reverse-proxy --inspector \
+          --pre-archive --pre-archive-max-configmaps 50 --initimage joyrex2001/kubedock:0.23.0 \
+          --request-cpu 500m --request-memory 768Mi --timeout 15m \
           --annotation cluster-autoscaler.kubernetes.io/safe-to-evict=false &
         pid=$!
         drain() {

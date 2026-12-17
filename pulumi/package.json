@@ -4,7 +4,8 @@
   "main": "index.ts",
   "dependencies": {
     "@pulumi/oddy": "file:sdks/oddy",
-    "@pulumi/pulumi": "^3.276.0"
+    "@pulumi/pulumi": "^3.276.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

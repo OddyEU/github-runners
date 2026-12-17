@@ -37,3 +37,15 @@ variable "github_token_version" {
   type        = number
   default     = 1
 }
+
+variable "min_runners" {
+  description = "Runners that wait for jobs at all times."
+  type        = number
+  default     = 2
+}
+
+variable "max_runners" {
+  description = "The most runners when jobs queue. Each takes 1.75 CPUs and 3.75 GiB of the organization's limits."
+  type        = number
+  default     = 8
+}

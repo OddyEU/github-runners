@@ -59,8 +59,7 @@ privileged containers and so no Docker-in-Docker. They run on Arm (arm64) nodes.
    - Containers: `docker run`, `docker compose` and Testcontainers work. The runner reaches a container's published
      ports on `127.0.0.1`. Containers reach each other by network alias, which becomes a Kubernetes Service, and all
      jobs share one namespace: give every container name and alias `$GITHUB_RUN_ID` and the job. There is no Docker
-     DNS server at 127.0.0.11 (an nginx `resolver` pointing there fails), and `--add-host` and `docker exec -w/-e` are
-     ignored. A container gets 500m CPU unless it has the label `com.joyrex2001.kubedock.request-cpu`; one container
+     DNS server at 127.0.0.11 (an nginx `resolver` pointing there fails). A container gets 500m CPU unless it has the label `com.joyrex2001.kubedock.request-cpu`; one container
      may have at most 2 CPUs and 4 GiB.
    - `docker build` and buildx don't work: build images with kaniko in a container, as `examples/ci.yml` does.
    - Raise test timeouts: a job's containers are pods, which may wait a minute or two for a node.
