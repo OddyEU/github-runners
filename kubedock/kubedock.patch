@@ -1,0 +1,444 @@
+diff --git a/internal/backend/copy.go b/internal/backend/copy.go
+index 8dcfa87..016f89d 100644
+--- a/internal/backend/copy.go
++++ b/internal/backend/copy.go
+@@ -40,7 +40,9 @@ func (in *instance) CopyToContainer(tainr *types.Container, reader io.Reader, ta
+ 		if compressed {
+ 			cmpflag = "z"
+ 		}
+-		cmd = []string{"tar", "-x" + cmpflag + "f", "-", "-C", target}
++		// --overwrite truncates files that exist rather than unlinking
++		// them, which fails for files mounted from a volume.
++		cmd = []string{"tar", "--overwrite", "-x" + cmpflag + "f", "-", "-C", target}
+ 	}
+ 
+ 	return in.copyCmd(exec.Request{
+diff --git a/internal/backend/deploy.go b/internal/backend/deploy.go
+index d3f6eb5..23f0347 100644
+--- a/internal/backend/deploy.go
++++ b/internal/backend/deploy.go
+@@ -153,6 +153,27 @@ func (in *instance) startContainer(tainr *types.Container) (DeployState, error)
+ 		}
+ 	}
+ 
++	// Extra hosts (host:ip) become host aliases in /etc/hosts.
++	for _, entry := range tainr.ExtraHosts {
++		host, ip, ok := strings.Cut(entry, ":")
++		if !ok || ip == "" || ip == "host-gateway" {
++			klog.Infof("ignoring extra host %s", entry)
++			continue
++		}
++		pod.Spec.HostAliases = append(pod.Spec.HostAliases, corev1.HostAlias{IP: ip, Hostnames: []string{host}})
++	}
++
++	// A tmpfs becomes an emptyDir, which is writable for every user, as a
++	// tmpfs with mode 1777.
++	for i, dst := range tainr.Tmpfs {
++		name := fmt.Sprintf("tmpfs-%d", i)
++		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
++			Name:         name,
++			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
++		})
++		pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: name, MountPath: dst})
++	}
++
+ 	if in.copyHelper {
+ 		if err := in.addCopyHelper(tainr, pod); err != nil {
+ 			return DeployFailed, err
+@@ -166,9 +187,21 @@ func (in *instance) startContainer(tainr *types.Container) (DeployState, error)
+ 	}
+ 
+ 	duplicateRequest := false
+-	if _, err := in.cli.CoreV1().Pods(in.namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
+-		return DeployFailed, err
+-	} else if errors.IsAlreadyExists(err) {
++	// A namespace's quota is shared by every job on the runners, so a pod that does not fit waits for the others
++	// to finish, as it would wait for a node, instead of failing.
++	waitUntil := time.Now().Add(time.Duration(in.timeOut) * time.Second)
++	var err2 error
++	for {
++		_, err2 = in.cli.CoreV1().Pods(in.namespace).Create(context.Background(), pod, metav1.CreateOptions{})
++		if err2 == nil || !errors.IsForbidden(err2) || !strings.Contains(err2.Error(), "exceeded quota") || time.Now().After(waitUntil) {
++			break
++		}
++		klog.Infof("waiting for quota for pod %s: %s", pod.Name, err2)
++		time.Sleep(5 * time.Second)
++	}
++	if err2 != nil && !errors.IsAlreadyExists(err2) {
++		return DeployFailed, err2
++	} else if errors.IsAlreadyExists(err2) {
+ 		duplicateRequest = true
+ 	}
+ 
+@@ -638,14 +671,29 @@ func (in *instance) addPreArchives(tainr *types.Container, pod *corev1.Pod) erro
+ 				}},
+ 			}},
+ 		})
+-		mounts = append(mounts, corev1.VolumeMount{
++		// The configmap is mounted in the setup init container only, which
++		// copies the file to the writable pf-data volume, so the container
++		// can change or replace it, as with docker.
++		initContainer.VolumeMounts = append(initContainer.VolumeMounts, corev1.VolumeMount{
+ 			Name:      name,
++			MountPath: preArchiveSource + "/" + id,
++		})
++		mounts = append(mounts, corev1.VolumeMount{
++			Name:      preArchiveData,
+ 			MountPath: dst,
+-			SubPath:   path.Base(dst),
++			SubPath:   id,
+ 		})
+ 	}
++	volumes = append(volumes, corev1.Volume{
++		Name:         preArchiveData,
++		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
++	})
++	initContainer.VolumeMounts = append(initContainer.VolumeMounts, corev1.VolumeMount{
++		Name:      preArchiveData,
++		MountPath: "/" + preArchiveData,
++	})
++	initContainer.Command = []string{"sh", "-c", "for d in " + preArchiveSource + "/*; do cp -p \"$d\"/* /" + preArchiveData + "/\"${d##*/}\"; done; " + initContainer.Command[2]}
+ 
+-	initContainer.VolumeMounts = append(initContainer.VolumeMounts, mounts...)
+ 	pod.Spec.InitContainers = []corev1.Container{*initContainer}
+ 	pod.Spec.Volumes = append(pod.Spec.Volumes, volumes...)
+ 	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, mounts...)
+@@ -653,6 +701,11 @@ func (in *instance) addPreArchives(tainr *types.Container, pod *corev1.Pod) erro
+ 	return nil
+ }
+ 
++const (
++	preArchiveSource = "/kubedock-pf"
++	preArchiveData   = "pf-data"
++)
++
+ // addCopyHelper adds an init container that installs the kubedock binary
+ // in a volume that is mounted in the main container, so it can be used to
+ // copy files to and from the container without depending on tar or a shell
+diff --git a/internal/backend/logs.go b/internal/backend/logs.go
+index d773249..3cbbd67 100644
+--- a/internal/backend/logs.go
++++ b/internal/backend/logs.go
+@@ -50,9 +50,10 @@ func (in *instance) getLogs(tainr *types.Container, opts *LogOptions, stop chan
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer stream.Close()
++	defer func() { stream.Close() }()
+ 
+ 	stopL := make(chan struct{}, 1)
++	lastRead := time.Now()
+ 
+ 	if opts.Follow {
+ 		go func() {
+@@ -74,6 +75,25 @@ func (in *instance) getLogs(tainr *types.Container, opts *LogOptions, stop chan
+ 		buf := make([]byte, 255)
+ 		n, err := stream.Read(buf)
+ 		if err == io.EOF {
++			// The API server ends a followed log early at times, when the container is still running;
++			// follow again from where the last read left off.
++			if opts.Follow && in.isPodActive(tainr) {
++				select {
++				case <-stopL:
++					close(stopL)
++					return nil
++				case <-time.After(time.Second):
++				}
++				stream.Close()
++				since := metav1.NewTime(lastRead.Add(-time.Second))
++				options.SinceTime = &since
++				options.TailLines = nil
++				stream, err = in.cli.CoreV1().Pods(in.namespace).GetLogs(tainr.GetPodName(), &options).Stream(context.Background())
++				if err != nil {
++					return err
++				}
++				continue
++			}
+ 			break
+ 		}
+ 		if err != nil {
+@@ -86,6 +106,7 @@ func (in *instance) getLogs(tainr *types.Container, opts *LogOptions, stop chan
+ 			continue
+ 		}
+ 		// write log to output
++		lastRead = time.Now()
+ 		if n, err = out.Write(buf[:n]); n == 0 || err != nil {
+ 			break
+ 		}
+@@ -115,3 +136,12 @@ func newPodLogOptions(opts *LogOptions) v1.PodLogOptions {
+ 		Timestamps: opts.Timestamps,
+ 	}
+ }
++
++// isPodActive returns true if the pod of the given container is pending or running.
++func (in *instance) isPodActive(tainr *types.Container) bool {
++	pod, err := in.cli.CoreV1().Pods(in.namespace).Get(context.Background(), tainr.GetPodName(), metav1.GetOptions{})
++	if err != nil {
++		return false
++	}
++	return pod.Status.Phase == v1.PodRunning || pod.Status.Phase == v1.PodPending
++}
+diff --git a/internal/model/types/container.go b/internal/model/types/container.go
+index 016870e..74bd94d 100644
+--- a/internal/model/types/container.go
++++ b/internal/model/types/container.go
+@@ -29,6 +29,8 @@ type Container struct {
+ 	Env            []string
+ 	Binds          []string
+ 	Mounts         []Mount
++	Tmpfs          []string
++	ExtraHosts     []string
+ 	PreArchives    []PreArchive
+ 	HostIP         string
+ 	ExposedPorts   map[string]interface{}
+@@ -282,13 +284,21 @@ func (co *Container) GetPodSecurityContext(context *corev1.PodSecurityContext) (
+ 		context = &corev1.PodSecurityContext{}
+ 	}
+ 
+-	parsed, err := strconv.ParseInt(user, 10, 64)
++	uid, gid, hasGroup := strings.Cut(user, ":")
++	parsed, err := strconv.ParseInt(uid, 10, 64)
+ 	if err != nil {
+-		return context, fmt.Errorf("failed to parse %s to Int64", user)
++		return context, fmt.Errorf("failed to parse %s to Int64", uid)
+ 	}
+-
+ 	context.RunAsUser = &parsed
+ 
++	if hasGroup {
++		group, err := strconv.ParseInt(gid, 10, 64)
++		if err != nil {
++			return context, fmt.Errorf("failed to parse %s to Int64", gid)
++		}
++		context.RunAsGroup = &group
++	}
++
+ 	return context, nil
+ }
+ 
+@@ -458,22 +468,20 @@ func (co *Container) GetPreArchiveFiles() map[string][]File {
+ 			klog.Errorf("error determining pre archive filenames: %s", err)
+ 			continue
+ 		}
+-		if len(fls) != 1 {
+-			continue
+-		}
+-		var dat bytes.Buffer
+-		if err := tar.UnpackFile(pa.Path, fls[0], bytes.NewReader(pa.Archive), io.Writer(&dat)); err != nil {
+-			klog.Errorf("error extracting %s from archive: %s", fls[0], err)
+-			continue
+-		}
+-		mode, err := tar.GetFileMode(pa.Path, fls[0], bytes.NewReader(pa.Archive))
+-		if err != nil {
+-			klog.Errorf("error getting %s file mode from archive: %s", mode, err)
+-			continue
++		for _, fl := range fls {
++			var dat bytes.Buffer
++			if err := tar.UnpackFile(pa.Path, fl, bytes.NewReader(pa.Archive), io.Writer(&dat)); err != nil {
++				klog.Errorf("error extracting %s from archive: %s", fl, err)
++				continue
++			}
++			mode, err := tar.GetFileMode(pa.Path, fl, bytes.NewReader(pa.Archive))
++			if err != nil {
++				klog.Errorf("error getting %s file mode from archive: %s", mode, err)
++				continue
++			}
++			files[fl] = []File{{FileMode: mode, Data: dat}}
++			klog.Infof("File mode for %s is: %o\n", fl, mode)
+ 		}
+-
+-		files[fls[0]] = []File{{FileMode: mode, Data: dat}}
+-		klog.Infof("File mode for %s is: %o\n", fls[0], mode)
+ 	}
+ 	return files
+ }
+diff --git a/internal/server/routes/common/archive.go b/internal/server/routes/common/archive.go
+index fad1341..534c934 100644
+--- a/internal/server/routes/common/archive.go
++++ b/internal/server/routes/common/archive.go
+@@ -55,7 +55,7 @@ func PutArchive(cr *ContextRouter, c *gin.Context) {
+ 		return
+ 	}
+ 
+-	if !tainr.Running && !tainr.Completed && cr.Config.PreArchive && tar.IsSingleFileArchive(archive) {
++	if !tainr.Running && !tainr.Completed && cr.Config.PreArchive && tar.IsFilesOnlyArchive(archive) {
+ 		tainr.PreArchives = append(tainr.PreArchives, types.PreArchive{Path: path, Archive: archive})
+ 		klog.V(2).Infof("adding prearchive: %v", tainr.PreArchives)
+ 		if err := cr.DB.SaveContainer(tainr); err != nil {
+diff --git a/internal/server/routes/common/exec.go b/internal/server/routes/common/exec.go
+index 1976273..2d10345 100644
+--- a/internal/server/routes/common/exec.go
++++ b/internal/server/routes/common/exec.go
+@@ -2,7 +2,6 @@ package common
+ 
+ import (
+ 	"encoding/json"
+-	"fmt"
+ 	"io"
+ 	"net/http"
+ 
+@@ -25,9 +24,19 @@ func ContainerExec(cr *ContextRouter, c *gin.Context) {
+ 		return
+ 	}
+ 
+-	if in.Env != nil && len(in.Env) > 0 {
+-		httputil.Error(c, http.StatusBadRequest, fmt.Errorf("env variables not supported"))
+-		return
++	// Kubernetes exec has no working directory or environment: run the
++	// command through a shell that sets them, which needs /bin/sh in the image.
++	if len(in.Env) > 0 || in.WorkingDir != "" {
++		script := ""
++		args := []string{}
++		if in.WorkingDir != "" {
++			script = `cd "$1" && shift && `
++			args = append(args, in.WorkingDir)
++		}
++		script += `exec env "$@"`
++		cmd := append([]string{"/bin/sh", "-c", script, "sh"}, args...)
++		cmd = append(cmd, in.Env...)
++		in.Cmd = append(cmd, in.Cmd...)
+ 	}
+ 
+ 	if !in.Stdout && !in.Stderr {
+diff --git a/internal/server/routes/common/types.go b/internal/server/routes/common/types.go
+index 4d53303..1c3bd6c 100644
+--- a/internal/server/routes/common/types.go
++++ b/internal/server/routes/common/types.go
+@@ -9,6 +9,7 @@ type ContainerExecRequest struct {
+ 	Stderr bool     `json:"AttachStderr"`
+ 	Tty    bool     `json:"Tty"`
+ 	Env    []string `json:"Env"`
++	WorkingDir string `json:"WorkingDir"`
+ }
+ 
+ // ExecStartRequest represents the json structure that is
+diff --git a/internal/server/routes/docker/containers.go b/internal/server/routes/docker/containers.go
+index f3c61ec..5386e94 100644
+--- a/internal/server/routes/docker/containers.go
++++ b/internal/server/routes/docker/containers.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"net/http"
++	"sort"
+ 	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+@@ -57,6 +58,11 @@ func ContainerCreate(cr *common.ContextRouter, c *gin.Context) {
+ 		OpenStdin:    in.OpenStdin,
+ 		AutoRemove:   in.HostConfig.AutoRemove,
+ 	}
++	for dst := range in.HostConfig.Tmpfs {
++		tainr.Tmpfs = append(tainr.Tmpfs, dst)
++	}
++	sort.Strings(tainr.Tmpfs)
++	tainr.ExtraHosts = in.HostConfig.ExtraHosts
+ 
+ 	if img, err := cr.DB.GetImageByNameOrID(in.Image); err != nil {
+ 		klog.Warningf("unable to fetch image details: %s", err)
+@@ -333,12 +339,18 @@ func getContainerInfo(cr *common.ContextRouter, tainr *types.Container, detail b
+ 	if err != nil {
+ 		errstr += err.Error()
+ 	}
++	// The pod's IP, once known, is the container's address on its
++	// networks, so other containers can reach it by IP.
++	ip := "127.0.0.1"
++	if tainr.HostIP != "" && tainr.HostIP != "0.0.0.0" {
++		ip = tainr.HostIP
++	}
+ 	netdtl := gin.H{}
+ 	for _, netw := range netws {
+ 		netdtl[netw.Name] = gin.H{
+ 			"NetworkID": netw.ID,
+ 			"Aliases":   tainr.NetworkAliases,
+-			"IPAddress": "127.0.0.1",
++			"IPAddress": ip,
+ 		}
+ 	}
+ 	mounts := []gin.H{}
+diff --git a/internal/server/routes/docker/types.go b/internal/server/routes/docker/types.go
+index 96efe25..32f3adb 100644
+--- a/internal/server/routes/docker/types.go
++++ b/internal/server/routes/docker/types.go
+@@ -54,6 +54,8 @@ type HostConfig struct {
+ 	NanoCpus     int    `json:"NanoCpus"`
+ 	NetworkMode  string `json:"NetworkMode"`
+ 	AutoRemove   bool   `json:"AutoRemove"`
++	Tmpfs        map[string]string `json:"Tmpfs"`
++	ExtraHosts   []string          `json:"ExtraHosts"`
+ }
+ 
+ // PortBinding represents a binding between to a port
+diff --git a/internal/util/image/image.go b/internal/util/image/image.go
+index 6d9eb39..32bfc35 100644
+--- a/internal/util/image/image.go
++++ b/internal/util/image/image.go
+@@ -3,6 +3,7 @@ package image
+ import (
+ 	"context"
+ 	"fmt"
++	"strings"
+ 
+ 	"go.podman.io/image/v5/image"
+ 	"go.podman.io/image/v5/transports/alltransports"
+@@ -39,9 +40,24 @@ func InspectConfig(name string) (*v1.Image, error) {
+ // parseImageSource converts image URL-like string to an ImageSource.
+ // The caller must call .Close() on the returned ImageSource.
+ func parseImageSource(ctx context.Context, sys *types.SystemContext, name string) (types.ImageSource, error) {
+-	ref, err := alltransports.ParseImageName(name)
++	ref, err := alltransports.ParseImageName(withoutTagIfDigest(name))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	return ref.NewImageSource(ctx, sys)
+ }
++
++// withoutTagIfDigest drops the tag of a reference that also has a digest
++// (repo:tag@sha256:...), which the parser refuses; the digest alone names
++// the same image.
++func withoutTagIfDigest(name string) string {
++	at := strings.Index(name, "@")
++	if at < 0 {
++		return name
++	}
++	repo := name[:at]
++	if colon := strings.LastIndex(repo, ":"); colon > strings.LastIndex(repo, "/") {
++		repo = repo[:colon]
++	}
++	return repo + name[at:]
++}
+diff --git a/internal/util/tar/tar.go b/internal/util/tar/tar.go
+index f5575df..804d5c7 100644
+--- a/internal/util/tar/tar.go
++++ b/internal/util/tar/tar.go
+@@ -164,6 +164,30 @@ func IsSingleFileArchive(archive []byte) bool {
+ 	return count == 1
+ }
+ 
++// IsFilesOnlyArchive will return true if the given archive holds at least
++// one regular file and nothing but regular files and directories.
++func IsFilesOnlyArchive(archive []byte) bool {
++	tr, err := NewReader(bytes.NewReader(archive))
++	if err != nil {
++		klog.Errorf("error reading tar archive: %v", err)
++		return false
++	}
++	files := 0
++	for {
++		header, err := tr.Next()
++		if err != nil {
++			return files > 0
++		}
++		switch header.Typeflag {
++		case tar.TypeReg:
++			files++
++		case tar.TypeDir:
++		default:
++			return false
++		}
++	}
++}
++
+ // GetTarSize will return the actual size of the tar file for a byte array
+ // containing padded tar data.
+ func GetTarSize(dat []byte) (int, error) {

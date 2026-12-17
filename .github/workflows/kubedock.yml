@@ -1,0 +1,70 @@
+name: kubedock
+
+# Builds kubedock (a Docker API whose containers run as pods) with kubedock/kubedock.patch for amd64 and arm64, and
+# publishes it as the release named in kubedock/release.env. The runners' kubedock sidecar downloads it from there and
+# checks it against the checksums in values/runners.yaml.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - kubedock/**
+      - .github/workflows/kubedock.yml
+  workflow_dispatch:
+
+concurrency:
+  group: kubedock
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the release
+        run: grep -E '^[A-Z_]+=' kubedock/release.env >> "$GITHUB_ENV"
+
+      - name: Skip a release that exists
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE" >/dev/null 2>&1; then
+            echo "$RELEASE exists; raise RELEASE in kubedock/release.env for a new build"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out kubedock
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          git clone -q https://github.com/joyrex2001/kubedock "$RUNNER_TEMP/src"
+          git -C "$RUNNER_TEMP/src" checkout -q "$KUBEDOCK_COMMIT"
+          git -C "$RUNNER_TEMP/src" apply "$GITHUB_WORKSPACE/kubedock/kubedock.patch"
+
+      - uses: actions/setup-go@v5
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          go-version-file: ${{ runner.temp }}/src/go.mod
+          cache: false
+
+      - name: Build
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN=auto go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/out/kubedock-linux-$arch" .
+          done
+          (cd "$RUNNER_TEMP/out" && sha256sum kubedock-linux-* > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Publish
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE" "$RUNNER_TEMP"/out/* --title "$RELEASE" \
+            --notes "kubedock $KUBEDOCK_COMMIT with kubedock/kubedock.patch at $GITHUB_SHA. Checksums in SHA256SUMS."
