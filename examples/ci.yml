@@ -1,0 +1,77 @@
+# A workflow for the runners on Oddy: tests with a database container, and an image built with kaniko.
+# Copy it to .github/workflows/ in the repository the runners serve.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push cancels the run in progress. The runners' job-completed hook removes the containers a cancelled job left.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # The label the runners were set up with.
+    runs-on: oddy
+    timeout-minutes: 30
+    strategy:
+      # Every job and its containers share the organization's CPU quota: run fewer at once than it fits.
+      max-parallel: 2
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runners are Arm (arm64) unless you changed their nodeSelector: setup actions pick the right build, and
+      # tools you download yourself need $(dpkg --print-architecture).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      # Containers run as pods next to the runner, all in one namespace: give each a name of its own per job, so two
+      # jobs never share one. Their ports are on 127.0.0.1, as with Docker on GitHub's runners.
+      - name: Start PostgreSQL
+        run: |
+          name="pg-${GITHUB_RUN_ID}-${GITHUB_JOB}-${{ matrix.shard }}"
+          docker run -d --name "$name" -e POSTGRES_PASSWORD=test -p 5432:5432 \
+            --label com.joyrex2001.kubedock.request-cpu=500m \
+            postgres:18
+          for _ in $(seq 1 60); do docker exec "$name" pg_isready -U postgres && break; sleep 2; done
+
+      - name: Test
+        env:
+          DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
+          # A job's containers start as pods, which can wait for a new node: give tests more time than on GitHub.
+          TEST_TIMEOUT_FACTOR: "3"
+          # The runner has 3.5 GiB; keep Node below it.
+          NODE_OPTIONS: --max-old-space-size=2048
+        run: npm test -- --shard=${{ matrix.shard }}/2
+
+  image:
+    needs: test
+    runs-on: oddy
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # No docker build: kaniko builds in a pod of its own from the checkout, a bind mount of the runner's directory.
+      # A container on Oddy may have at most 2 CPUs and 4 GiB; GOMEMLIMIT keeps kaniko below that.
+      - name: Build
+        run: |
+          context="$RUNNER_TEMP/context"
+          rm -rf "$context" && mkdir -p "$context"
+          git archive HEAD | tar -x -C "$context"
+          docker run --rm -e GOMEMLIMIT=3GiB -v "$context:/workspace" \
+            --label com.joyrex2001.kubedock.request-cpu=1500m \
+            --label com.joyrex2001.kubedock.request-memory=4Gi \
+            ghcr.io/osscontainertools/kaniko:v1.29.3 \
+            --context dir:///workspace --dockerfile /workspace/Dockerfile --no-push --snapshot-mode=redo

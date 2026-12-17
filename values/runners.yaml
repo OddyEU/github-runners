@@ -2,9 +2,15 @@
 #   ${GITHUB_OWNER}/${GITHUB_REPO}  the repository the runners take jobs of, such as acme/shop
 #   ${RUNNER_LABEL}                 the label workflows ask for with runs-on
 #
+# This is the setup Oddy runs its own CI on. A runner takes one job after another; the autoscaler adds runners for
+# queued jobs (2 to 8) and removes idle ones 15 minutes after the last scale-up.
+#
 # Docker: Oddy runs no privileged pods, so there is no Docker-in-Docker. Every runner pod has a kubedock sidecar instead:
-# a Docker API on 127.0.0.1:2375 whose containers run as pods next to the runner. docker run, docker compose and
-# Testcontainers work unchanged.
+# a Docker API on 127.0.0.1:2375 whose containers run as pods in this namespace. docker run, docker compose and
+# Testcontainers work; images are built with kaniko (see examples/ci.yml).
+#
+# Changing the runner template while the organization's quota is full stalls: the old runners stay until new ones are
+# ready. Rename the RunnerDeployment (and the HRA's scaleTargetRef) instead, so the old runners go first.
 resources:
   - apiVersion: v1
     kind: ServiceAccount
@@ -17,7 +23,7 @@ resources:
       name: kubedock
     rules:
       - apiGroups: [""]
-        resources: [pods, pods/log, pods/exec, services, configmaps]
+        resources: [pods, pods/log, pods/exec, pods/attach, pods/portforward, services, configmaps]
         verbs: [get, list, watch, create, update, patch, delete]
   - apiVersion: rbac.authorization.k8s.io/v1
     kind: RoleBinding
@@ -35,12 +41,33 @@ resources:
     metadata:
       name: runner-hooks
     data:
+      tools.sh: |
+        #!/bin/bash
+        # Installs what GitHub's ubuntu-24.04 image has and workflows often use, once per runner (the image's
+        # job-started hook runs every file in /etc/arc/hooks/job-started.d before each job). Node on Arm needs
+        # libatomic1. Add what your workflows need.
+        set -euo pipefail
+        [ -f /tmp/.tools-installed ] && exit 0
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          libatomic1 build-essential shellcheck zstd xz-utils unzip gh openssh-client >/dev/null
+        arch=$(dpkg --print-architecture)
+        case "$arch" in
+          amd64) sum=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973 ;;
+          arm64) sum=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67 ;;
+        esac
+        sudo curl -fsSL --retry 5 -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_$arch"
+        echo "$sum  /usr/local/bin/yq" | sha256sum -c --quiet
+        sudo chmod +x /usr/local/bin/yq
+        touch /tmp/.tools-installed
       kubedock.sh: |
         #!/bin/bash
         # The sidecar: downloads kubedock, checks it and serves the Docker API on 127.0.0.1:2375. Oddy caps a pod's
         # CPU at its request, so job containers get 500m unless they ask for more with the label
         # com.joyrex2001.kubedock.request-cpu. On SIGTERM kubedock deletes its pods, so it first waits (at most
         # 2 hours) for the runner's job to end.
+        # Upstream kubedock 0.23.0 ignores --add-host and the working directory and environment of docker exec, and
+        # fails when a job's container waits for quota longer than --timeout: see the README's notes on workflows.
         set -euo pipefail
         version=0.23.0
         case "$(dpkg --print-architecture)" in
@@ -127,14 +154,19 @@ resources:
                 defaultMode: 493
           volumeMounts:
             - name: hooks
+              mountPath: /etc/arc/hooks/job-started.d/tools.sh
+              subPath: tools.sh
+            - name: hooks
               mountPath: /etc/arc/hooks/job-started.d/kubedock-ready.sh
               subPath: kubedock-ready.sh
             - name: hooks
               mountPath: /etc/arc/hooks/job-completed.d/kubedock-cleanup.sh
               subPath: kubedock-cleanup.sh
+          # Oddy sets a pod's limits to its requests. 3.5 GiB fits Pulumi (2.4 GiB with GOMEMLIMIT, GOGC and a Node heap
+          # limit set, 3.7 GiB without); the job's containers are pods of their own and don't count here.
           resources:
-            requests: { cpu: 1500m, memory: 3Gi }
-            limits: { cpu: 1500m, memory: 3Gi }
+            requests: { cpu: 1650m, memory: 3584Mi }
+            limits: { cpu: 1650m, memory: 3584Mi }
           sidecarContainers:
             - name: kubedock
               image: summerwind/actions-runner:v2.339.1-ubuntu-24.04
@@ -156,6 +188,7 @@ resources:
                 # The runner's work directory, where the jobs' bind mounts come from.
                 - name: runner
                   mountPath: /runner
+              # It used at most 0.08 CPU and 90 MiB building images and running integration tests.
               resources:
                 requests: { cpu: 100m, memory: 256Mi }
                 limits: { cpu: 100m, memory: 256Mi }

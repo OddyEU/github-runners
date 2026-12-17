@@ -6,6 +6,8 @@ authSecret:
   create: false
   name: oddy-service-arc-secrets
 syncPeriod: 30s
+# An idle runner goes 15 minutes after the last scale-up, so jobs that follow each other find a runner waiting.
+defaultScaleDownDelay: 15m
 scope:
   singleNamespace: true
 metrics:
