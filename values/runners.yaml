@@ -1,0 +1,178 @@
+# The runners, through the bedag/raw chart. setup.sh, Terraform and Pulumi fill in the placeholders:
+#   ${GITHUB_OWNER}/${GITHUB_REPO}  the repository the runners take jobs of, such as acme/shop
+#   ${RUNNER_LABEL}                 the label workflows ask for with runs-on
+#
+# Docker: Oddy runs no privileged pods, so there is no Docker-in-Docker. Every runner pod has a kubedock sidecar instead:
+# a Docker API on 127.0.0.1:2375 whose containers run as pods next to the runner. docker run, docker compose and
+# Testcontainers work unchanged.
+resources:
+  - apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: runner
+  # What kubedock needs to run a job's containers as pods in this namespace.
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata:
+      name: kubedock
+    rules:
+      - apiGroups: [""]
+        resources: [pods, pods/log, pods/exec, services, configmaps]
+        verbs: [get, list, watch, create, update, patch, delete]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata:
+      name: runner-kubedock
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: Role
+      name: kubedock
+    subjects:
+      - kind: ServiceAccount
+        name: runner
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: runner-hooks
+    data:
+      kubedock.sh: |
+        #!/bin/bash
+        # The sidecar: downloads kubedock, checks it and serves the Docker API on 127.0.0.1:2375. Oddy caps a pod's
+        # CPU at its request, so job containers get 500m unless they ask for more with the label
+        # com.joyrex2001.kubedock.request-cpu. On SIGTERM kubedock deletes its pods, so it first waits (at most
+        # 2 hours) for the runner's job to end.
+        set -euo pipefail
+        version=0.23.0
+        case "$(dpkg --print-architecture)" in
+          amd64) asset=kubedock_linux_x86_64.tar.gz sum=a58b35b8a8870054a4e4605c4a896e10fdac3e688fcb8b3896e898671ddeaacc ;;
+          arm64) asset=kubedock_linux_arm64.tar.gz sum=8d214dd7cc485483bde86193470b436f791e309bb4c4618c142d8fbf7435605d ;;
+        esac
+        curl -fsSL --retry 10 --retry-all-errors -o /tmp/kubedock.tar.gz \
+          "https://github.com/joyrex2001/kubedock/releases/download/$version/$asset"
+        echo "$sum  /tmp/kubedock.tar.gz" | sha256sum -c --quiet
+        tar -xzf /tmp/kubedock.tar.gz -C /tmp kubedock
+        /tmp/kubedock server --listen-addr 127.0.0.1:2375 --reverse-proxy --inspector --pre-archive \
+          --initimage "joyrex2001/kubedock:$version" --request-cpu 500m --request-memory 768Mi --timeout 15m \
+          --annotation cluster-autoscaler.kubernetes.io/safe-to-evict=false &
+        pid=$!
+        drain() {
+          waited=0
+          while [ -e /runner/.job-running ] && [ "$waited" -lt 7200 ]; do sleep 5; waited=$((waited + 5)); done
+          kill -TERM "$pid" 2>/dev/null || true
+        }
+        trap drain TERM INT
+        wait "$pid" || true
+        wait "$pid" || true
+      kubedock-ready.sh: |
+        #!/bin/bash
+        # Before each job: tell the sidecar a job runs, and wait until its Docker API answers.
+        touch /runner/.job-running
+        for _ in $(seq 1 120); do curl -fsS -o /dev/null http://127.0.0.1:2375/version && exit 0; sleep 1; done
+        echo "kubedock is not answering on 127.0.0.1:2375" >&2
+        exit 1
+      kubedock-cleanup.sh: |
+        #!/bin/bash
+        # After each job: remove the containers and networks it left, and tell the sidecar the job is over.
+        docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
+        docker network ls -q --filter type=custom | xargs -r docker network rm >/dev/null 2>&1 || true
+        rm -f /runner/.job-running
+        exit 0
+  - apiVersion: actions.summerwind.dev/v1alpha1
+    kind: RunnerDeployment
+    metadata:
+      name: runners
+    spec:
+      template:
+        metadata:
+          annotations:
+            # The cluster autoscaler must not take a node away under a running job.
+            cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+        spec:
+          repository: ${GITHUB_OWNER}/${GITHUB_REPO}
+          labels:
+            - ${RUNNER_LABEL}
+          # A runner takes one job after another, so jobs that follow each other start in seconds.
+          ephemeral: false
+          dockerEnabled: false
+          serviceAccountName: runner
+          # A runner the autoscaler removes finishes its job first, for up to 2 hours.
+          terminationGracePeriodSeconds: 7260
+          image: summerwind/actions-runner:v2.339.1-ubuntu-24.04
+          # Oddy's arm64 workers have the most room; use amd64 if your jobs need it.
+          nodeSelector:
+            kubernetes.io/arch: arm64
+          # Runners spread over nodes, so one node going away takes at most one runner.
+          topologySpreadConstraints:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  runner-deployment-name: runners
+          env:
+            - name: DOCKER_HOST
+              value: tcp://127.0.0.1:2375
+            # kubedock removes a job's containers itself, and their ports are on this pod's loopback.
+            - name: TESTCONTAINERS_RYUK_DISABLED
+              value: "true"
+            - name: TESTCONTAINERS_HOST_OVERRIDE
+              value: 127.0.0.1
+            - name: RUNNER_GRACEFUL_STOP_TIMEOUT
+              value: "7200"
+          volumes:
+            - name: hooks
+              configMap:
+                name: runner-hooks
+                # 0755
+                defaultMode: 493
+          volumeMounts:
+            - name: hooks
+              mountPath: /etc/arc/hooks/job-started.d/kubedock-ready.sh
+              subPath: kubedock-ready.sh
+            - name: hooks
+              mountPath: /etc/arc/hooks/job-completed.d/kubedock-cleanup.sh
+              subPath: kubedock-cleanup.sh
+          resources:
+            requests: { cpu: 1500m, memory: 3Gi }
+            limits: { cpu: 1500m, memory: 3Gi }
+          sidecarContainers:
+            - name: kubedock
+              image: summerwind/actions-runner:v2.339.1-ubuntu-24.04
+              command: ["/etc/kubedock/kubedock.sh"]
+              env:
+                - name: NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                # The job's containers are named after the runner.
+                - name: POD_NAME_PREFIX
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+              volumeMounts:
+                - name: hooks
+                  mountPath: /etc/kubedock/kubedock.sh
+                  subPath: kubedock.sh
+                # The runner's work directory, where the jobs' bind mounts come from.
+                - name: runner
+                  mountPath: /runner
+              resources:
+                requests: { cpu: 100m, memory: 256Mi }
+                limits: { cpu: 100m, memory: 256Mi }
+  - apiVersion: actions.summerwind.dev/v1alpha1
+    kind: HorizontalRunnerAutoscaler
+    metadata:
+      name: runners
+    spec:
+      scaleTargetRef:
+        kind: RunnerDeployment
+        name: runners
+      # Two runners wait for jobs at all times; more start when jobs queue, up to 8.
+      minReplicas: 2
+      maxReplicas: 8
+      # An idle runner goes 15 minutes after the last scale-up.
+      scaleDownDelaySecondsAfterScaleOut: 900
+      metrics:
+        - type: TotalNumberOfQueuedAndInProgressWorkflowRuns
+          repositoryNames:
+            - ${GITHUB_REPO}

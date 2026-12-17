@@ -1,0 +1,23 @@
+name: oddy-github-runners
+description: Self-hosted GitHub Actions runners on Oddy
+runtime: nodejs
+packages:
+  oddy:
+    source: terraform-provider
+    version: 1.1.4
+    parameters:
+      - oddy.dev/oddy/oddy
+      - 0.27.0
+config:
+  org:
+    type: string
+  app:
+    type: string
+    default: github-runners
+  githubOwner:
+    type: string
+  githubRepo:
+    type: string
+  runnerLabel:
+    type: string
+    default: oddy

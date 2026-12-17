@@ -1,0 +1,29 @@
+# cert-manager issues the certificate of the runner controller's webhook.
+# Two of everything, so a node going away doesn't stop it.
+crds:
+  enabled: true
+  keep: true
+replicaCount: 2
+podDisruptionBudget:
+  enabled: true
+global:
+  leaderElection:
+    # The track's namespace: leader election may not use kube-system.
+    namespace: ${NAMESPACE}
+resources:
+  requests: { cpu: 10m, memory: 64Mi }
+webhook:
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+cainjector:
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+  resources:
+    requests: { cpu: 10m, memory: 64Mi }
+startupapicheck:
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }

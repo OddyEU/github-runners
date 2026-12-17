@@ -1,0 +1,16 @@
+# The community actions-runner-controller: it registers runners with GitHub and scales them with the queue.
+# It reads the GitHub token from the key github_token of this service's own secrets.
+replicaCount: 2
+authSecret:
+  enabled: true
+  create: false
+  name: oddy-service-arc-secrets
+syncPeriod: 30s
+scope:
+  singleNamespace: true
+metrics:
+  proxy:
+    enabled: false
+resources:
+  requests: { cpu: 50m, memory: 128Mi }
+  limits: { memory: 256Mi }

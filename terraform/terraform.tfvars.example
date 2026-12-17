@@ -1,0 +1,5 @@
+org          = "acme"
+github_owner = "acme"
+github_repo  = "shop"
+runner_label = "oddy"
+# github_token: set TF_VAR_github_token in the environment instead of writing it here.

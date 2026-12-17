@@ -1,0 +1,16 @@
+{
+  "name": "oddy-github-runners",
+  "private": true,
+  "main": "index.ts",
+  "dependencies": {
+    "@pulumi/oddy": "file:sdks/oddy",
+    "@pulumi/pulumi": "^3.276.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^5.9.3"
+  },
+  "allowScripts": {
+    "file:sdks/oddy": true
+  }
+}
