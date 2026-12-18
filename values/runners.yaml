@@ -1,4 +1,4 @@
-# The runners, through the bedag/raw chart. setup.sh, Terraform and Pulumi fill in the placeholders:
+# The runners, through the OddyEU/helm-raw chart. setup.sh, Terraform and Pulumi fill in the placeholders:
 #   ${GITHUB_OWNER}/${GITHUB_REPO}  the repository the runners take jobs of, such as acme/shop
 #   ${RUNNER_LABEL}                 the label workflows ask for with runs-on
 #

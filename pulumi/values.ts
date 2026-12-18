@@ -54,7 +54,7 @@ export interface RunnerSettings {
 // Pulumi runs the program in this directory.
 const hook = (name: string) => fs.readFileSync(path.join("..", "hooks", name), "utf8");
 
-// The runners, through the bedag/raw chart. A runner takes one job after another; the autoscaler adds runners for
+// The runners, through the OddyEU/helm-raw chart. A runner takes one job after another; the autoscaler adds runners for
 // queued jobs and removes idle ones 15 minutes after the last scale-up. Oddy runs no privileged pods, so there is no
 // Docker-in-Docker: every runner pod has a kubedock sidecar, a Docker API on 127.0.0.1:2375 whose containers run as
 // pods in this namespace. Changing the runner template while the organization's quota is full stalls (the old runners

@@ -16,7 +16,7 @@ One Oddy app, `github-runners`, with three Helm services in its track `main`, al
 | -------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | `cert-manager` | `cert-manager` `v1.21.4` from `https://charts.jetstack.io`                                    | Certificates for the controller's admission webhook         |
 | `arc`          | `actions-runner-controller` `0.23.7` from `https://actions-runner-controller.github.io/actions-runner-controller` | Registers runners with GitHub, scales them with the queue |
-| `runners`      | `raw` `2.0.2` from `https://bedag.github.io/helm-charts`                                      | The RunnerDeployment, its autoscaler, hooks and kubedock    |
+| `runners`      | `raw` `2.0.2` from `https://oddyeu.github.io/helm-raw`                                        | The RunnerDeployment, its autoscaler, hooks and kubedock    |
 
 The runners are persistent: each takes one job after another. Two always wait, up to eight run when jobs queue, and an
 idle one goes 15 minutes after the last scale-up. Each runner pod has 1.65 CPUs and 3.5 GiB, plus a `kubedock` sidecar

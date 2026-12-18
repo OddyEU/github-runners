@@ -55,7 +55,7 @@ new oddy.Service(
     name: "runners",
     kind: "helm",
     reachability: "internal",
-    chartRepo: "https://bedag.github.io/helm-charts",
+    chartRepo: "https://oddyeu.github.io/helm-raw",
     chart: "raw",
     version: "2.0.2",
     values: stringify(

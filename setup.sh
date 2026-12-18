@@ -42,7 +42,7 @@ until oddy apps get "$APP" --org "$ODDY_ORG" -o json |
 done
 
 oddy services create --org "$ODDY_ORG" --app "$APP" --name runners --kind helm --reachability internal \
-  --chart-repo https://bedag.github.io/helm-charts --chart raw --version 2.0.2 \
+  --chart-repo https://oddyeu.github.io/helm-raw --chart raw --version 2.0.2 \
   --values "$(envsubst '$GITHUB_OWNER $GITHUB_REPO $RUNNER_LABEL' < values/runners.yaml)"
 
 echo "Runners with the label $RUNNER_LABEL register on https://github.com/$GITHUB_OWNER/$GITHUB_REPO/settings/actions/runners"

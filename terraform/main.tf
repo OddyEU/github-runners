@@ -91,7 +91,7 @@ resource "oddy_secret" "github_token" {
   value_wo_version = var.github_token_version
 }
 
-# The runners, through the bedag/raw chart. A runner takes one job after another; the autoscaler adds runners for
+# The runners, through the OddyEU/helm-raw chart. A runner takes one job after another; the autoscaler adds runners for
 # queued jobs and removes idle ones 15 minutes after the last scale-up. Oddy runs no privileged pods, so there is no
 # Docker-in-Docker: every runner pod has a kubedock sidecar, a Docker API on 127.0.0.1:2375 whose containers run as
 # pods in this namespace. Changing the runner template while the organization's quota is full stalls (the old runners
@@ -101,7 +101,7 @@ resource "oddy_service" "runners" {
   name         = "runners"
   kind         = "helm"
   reachability = "internal"
-  chart_repo   = "https://bedag.github.io/helm-charts"
+  chart_repo   = "https://oddyeu.github.io/helm-raw"
   chart        = "raw"
   version      = "2.0.2"
   values = yamlencode({
